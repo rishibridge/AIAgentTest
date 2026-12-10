@@ -5,6 +5,7 @@ Run: python ally/scripts/gcp_usage_report.py --days 30
 """
 import argparse
 import json
+import shutil
 import subprocess
 from collections import Counter, defaultdict
 from datetime import datetime, timezone, timedelta
@@ -19,8 +20,9 @@ BOT_MARKERS = (
 
 
 def run_gcloud_logging(query: str, limit: int, days: int):
+    gcloud_bin = shutil.which("gcloud") or shutil.which("gcloud.cmd") or "gcloud"
     cmd = [
-        "gcloud", "logging", "read", query,
+        gcloud_bin, "logging", "read", query,
         f"--limit={limit}",
         f"--freshness={days}d",
         "--format=json",
