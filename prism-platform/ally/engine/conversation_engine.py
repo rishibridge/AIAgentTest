@@ -435,8 +435,8 @@ class ConversationEngine:
                         )
                     )
 
-                # Send tool results back to model (after emergency alert or on final round, force spoken text mode="NONE")
-                contents.append(types.Content(role="tool", parts=function_responses))
+                # Send tool results back to model (Gemini API requires role="user" for function_response turns)
+                contents.append(types.Content(role="user", parts=function_responses))
                 next_config = (
                     config_force_text
                     if (round_count >= max_rounds or has_emergency_in_batch or emergency_executed_this_round)

@@ -363,3 +363,37 @@ export const recordDebateVerdict = (patientId, payload) =>
     method: 'POST',
     body: JSON.stringify(payload),
   });
+
+// ── Lightweight Privacy-Safe Funnel Telemetry ───────────────────────
+const TELEMETRY_SID_KEY = 'ally_anon_sid';
+
+function getAnonSessionId() {
+  try {
+    let sid = sessionStorage.getItem(TELEMETRY_SID_KEY);
+    if (!sid) {
+      sid = `s_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36).slice(-4)}`;
+      sessionStorage.setItem(TELEMETRY_SID_KEY, sid);
+    }
+    return sid;
+  } catch {
+    return 's_anon';
+  }
+}
+
+export function trackEvent(event, meta = {}) {
+  try {
+    const viewport = typeof window !== 'undefined' && window.innerWidth < 768 ? 'mobile' : 'desktop';
+    fetch(`${API_BASE}/api/v1/telemetry`, {
+      method: 'POST',
+      keepalive: true,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        event,
+        session_id: getAnonSessionId(),
+        meta: { viewport, ...meta },
+      }),
+    }).catch(() => {});
+  } catch {
+    // non-blocking telemetry — never fail UI
+  }
+}

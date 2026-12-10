@@ -38,6 +38,7 @@ from ally.engine.persistence import (
     save_user_feedback,
     list_user_feedback,
     list_tester_acknowledgements,
+    get_persistence_backend_info,
     DEFAULT_DATA_DIR,
 )
 
@@ -147,6 +148,7 @@ def _extract_auth_claims(request: Request) -> Optional[Dict[str, Any]]:
 _PUBLIC_PATHS = {
     "/api/v1/health",
     "/api/v1/auth/accept-terms",
+    "/api/v1/telemetry",
 }
 
 _MODEL_SPENDING_PATTERNS = [
@@ -173,6 +175,8 @@ _ADMIN_ONLY_PATTERNS = [
     ("POST", re.compile(r"^/api/v1/patients/[^/]+/graph/reset$")),
     ("GET", re.compile(r"^/api/v1/phi-acknowledgements$")),
     ("GET", re.compile(r"^/api/v1/feedback$")),
+    ("GET", re.compile(r"^/api/v1/telemetry/recent$")),
+    ("GET", re.compile(r"^/api/v1/admin/persistence-status$")),
 ]
 
 _PATIENT_ROUTE_RE = re.compile(r"^/api/v1/patients/([^/]+)(?:/.*)?$")
@@ -495,6 +499,93 @@ def get_phi_acknowledgements():
     data_dir = store.get("data_dir") or DEFAULT_DATA_DIR
     items = list_tester_acknowledgements(data_dir=data_dir)
     return {"count": len(items), "acknowledgements": items}
+
+
+# ── Lightweight Privacy-Safe Funnel Telemetry & Admin Diagnostics ───
+
+_ALLOWED_TELEMETRY_EVENTS = {
+    "gate_viewed",
+    "terms_accepted",
+    "landing_viewed",
+    "hook_started",
+    "hook_completed",
+    "demo_started",
+    "demo_phase_viewed",
+    "patient_picker_opened",
+    "new_user_modal_opened",
+    "new_user_tab_switched",
+    "live_chat_opened",
+    "clinician_opened",
+    "feedback_modal_opened",
+}
+
+_TELEMETRY_RATE_LIMIT_PER_MIN = int(os.environ.get("ALLY_TELEMETRY_RATE_LIMIT_PER_MIN", "60"))
+_recent_telemetry: Deque[Dict[str, Any]] = collections.deque(maxlen=500)
+
+
+class TelemetryEventRequest(BaseModel):
+    event: str = Field(..., max_length=48)
+    session_id: str = Field(default="", max_length=48)
+    meta: Optional[Dict[str, Any]] = None
+
+
+@app.post("/api/v1/telemetry")
+def record_funnel_telemetry(req: TelemetryEventRequest, request: Request):
+    """
+    Record an anonymous, non-PII UI funnel milestone to structured stdout (Cloud Logging jsonPayload).
+    Strictly allowlisted event names and bounded metadata keys/values; rate-limited per IP.
+    """
+    from datetime import datetime
+
+    event_name = (req.event or "").strip().lower()
+    if event_name not in _ALLOWED_TELEMETRY_EVENTS:
+        raise HTTPException(400, f"Unsupported telemetry event '{event_name}'")
+
+    client_ip = request.client.host if request.client else "unknown"
+    if not _check_rate_limit(f"telemetry:{client_ip}", _TELEMETRY_RATE_LIMIT_PER_MIN):
+        raise HTTPException(429, "Telemetry rate limit exceeded")
+
+    safe_meta: Dict[str, str] = {}
+    if isinstance(req.meta, dict):
+        for idx, (k, v) in enumerate(req.meta.items()):
+            if idx >= 6:
+                break
+            clean_k = re.sub(r"[^a-z0-9_]", "", str(k).lower())[:32]
+            if not clean_k:
+                continue
+            safe_meta[clean_k] = str(v).strip()[:64]
+
+    ua = (request.headers.get("user-agent") or "").lower()
+    device_type = "mobile" if any(m in ua for m in ("iphone", "android", "mobile", "ipad")) else "desktop"
+
+    entry = {
+        "severity": "INFO",
+        "log_type": "ally_funnel_telemetry",
+        "event": event_name,
+        "session_id": re.sub(r"[^a-zA-Z0-9_-]", "", (req.session_id or ""))[:40],
+        "device_type": device_type,
+        "meta": safe_meta,
+        "timestamp": datetime.utcnow().isoformat() + "Z",
+    }
+    _recent_telemetry.append(entry)
+    print(json.dumps(entry, separators=(",", ":")), flush=True)
+    return {"status": "recorded"}
+
+
+@app.get("/api/v1/telemetry/recent")
+def get_recent_telemetry():
+    """Admin-only view of recent in-memory funnel telemetry events."""
+    events = list(_recent_telemetry)
+    return {"count": len(events), "events": events[-200:]}
+
+
+@app.get("/api/v1/admin/persistence-status")
+def get_admin_persistence_status():
+    """Admin-only diagnostics for local + GCS persistence state."""
+    info = get_persistence_backend_info()
+    fw = store.get("firewall")
+    info["loaded_patient_count"] = len(fw.graphs) if fw else 0
+    return info
 
 
 @app.on_event("startup")

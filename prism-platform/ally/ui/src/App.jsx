@@ -958,7 +958,7 @@ function PatientPicker({ onSelectPatient, onBack, isClinician, onToggleClinician
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
           <button
             data-testid="open-feedback-btn"
-            onClick={() => setShowFeedbackModal(true)}
+            onClick={() => { api.trackEvent('feedback_modal_opened', { source: 'patient_picker' }); setShowFeedbackModal(true); }}
             style={{
               background: 'rgba(95,174,176,0.08)',
               border: '1px solid rgba(95,174,176,0.3)',
@@ -1122,7 +1122,7 @@ function PatientPicker({ onSelectPatient, onBack, isClinician, onToggleClinician
           {/* Try Ally as a New User Card (Blank Slate • Session #1) */}
           <button
             data-testid="try-ally-new-user-card"
-            onClick={() => { setNewUserModalTab('new'); setShowNewUserModal(true); }}
+            onClick={() => { api.trackEvent('new_user_modal_opened'); setNewUserModalTab('new'); setShowNewUserModal(true); }}
             style={{
               width: '280px', padding: '28px 24px',
               background: 'rgba(217,184,115,0.05)',
@@ -2334,6 +2334,7 @@ function App() {
     setGateError(null);
     try {
       await api.acceptTerms();
+      api.trackEvent('terms_accepted');
       setShowDisclaimer(false);
     } catch (e) {
       setGateError(`Unable to establish authorized session: ${e.message}`);
@@ -2341,6 +2342,32 @@ function App() {
       setAcceptingTerms(false);
     }
   };
+
+  // Emit privacy-safe funnel telemetry on Entry Gate, Landing, Hook, and Guided Demo milestones
+  useEffect(() => {
+    if (appMode === APP_MODE.LANDING) {
+      api.trackEvent(showDisclaimer ? 'gate_viewed' : 'landing_viewed');
+    } else if (appMode === APP_MODE.PATIENT_PICKER) {
+      api.trackEvent('patient_picker_opened', { mode: isClinician ? 'clinician' : 'patient' });
+    } else if (appMode === APP_MODE.LIVE_CHAT) {
+      api.trackEvent('live_chat_opened', {
+        patient_type: String(selectedPatientId || '').startsWith('user_') ? 'custom' : 'canonical',
+      });
+    } else if (appMode === APP_MODE.CLINICIAN_CHAT) {
+      api.trackEvent('clinician_opened', {
+        patient_type: String(selectedPatientId || '').startsWith('user_') ? 'custom' : 'canonical',
+      });
+    }
+  }, [appMode, showDisclaimer, isClinician, selectedPatientId]);
+
+  useEffect(() => {
+    if (appMode === APP_MODE.DEMO && !showIntro) {
+      api.trackEvent('demo_phase_viewed', {
+        phase: PHASES[phaseIdx] || 'end',
+        phase_idx: String(phaseIdx),
+      });
+    }
+  }, [appMode, showIntro, phaseIdx]);
 
   const phase = PHASES[phaseIdx] || 'end';
   const isElena = phase.includes('elena') || phase === 'elena_profile';
@@ -2468,6 +2495,7 @@ function App() {
       )}
       <LandingPage
         onDemoMode={() => {
+          api.trackEvent('hook_started');
           setPhaseIdx(0); setChatIndex(0); setIsPlaying(false);
           setSpeedMultiplier(1); setLiveMode(false);
           setShowIntro(true);
@@ -2526,7 +2554,7 @@ function App() {
 
   // ── DEMO MODE (isolated canonical 18-step presentation) ────────
   if (showIntro) {
-    return <IntroSequence onComplete={() => setShowIntro(false)} />;
+    return <IntroSequence onComplete={() => { api.trackEvent('hook_completed'); api.trackEvent('demo_started'); setShowIntro(false); }} />;
   }
 
   let nodes = isElena ? ELENA_NODES_INITIAL : DANIEL_NODES_INITIAL;

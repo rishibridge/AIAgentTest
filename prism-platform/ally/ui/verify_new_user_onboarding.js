@@ -540,6 +540,65 @@ const PREFIX = URL.includes('run.app') ? 'gcp_nu' : 'local_nu';
       `signedToken=${secHardeningAudit.hasSignedToken}, idorProfile=${secHardeningAudit.idorProfileStatus}, idorGraph=${secHardeningAudit.idorGraphStatus}, spoofedHeader=${secHardeningAudit.spoofedGetStatus}, leakedInList=${secHardeningAudit.leakedInSpoofedList}, validSignedUnlock=${secHardeningAudit.signedUnlockStatus}, oversizedPayload=${secHardeningAudit.oversizedFbStatus}`
     );
 
+    // TC-NU-12: Funnel Telemetry Allowlist, Admin Diagnostics RBAC & Durable Persistence Status
+    const telemetryAndPersistAudit = await page.evaluate(async ({ apiBase, tok, isProd }) => {
+      // Invalid event rejected (400)
+      const badEvRes = await fetch(`${apiBase}/api/v1/telemetry`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ event: 'evil_arbitrary_event', session_id: 's_test' }),
+      });
+      // Regular user blocked from telemetry/recent and admin/persistence-status (403)
+      const userTelRes = await fetch(`${apiBase}/api/v1/telemetry/recent`, {
+        headers: { 'X-Ally-Token': tok },
+      });
+      const userPersistRes = await fetch(`${apiBase}/api/v1/admin/persistence-status`, {
+        headers: { 'X-Ally-Token': tok },
+      });
+      // Admin can inspect recorded UI funnel milestones
+      const adminTelRes = await fetch(`${apiBase}/api/v1/telemetry/recent`, {
+        headers: { 'X-Ally-Token': tok, 'X-Ally-Admin-Key': 'ally-local-admin-2026' },
+      });
+      const adminTelData = await adminTelRes.json();
+      const eventNames = new Set((adminTelData.events || []).map(e => e.event));
+
+      // Admin can inspect persistence backend mode
+      const adminPersistRes = await fetch(`${apiBase}/api/v1/admin/persistence-status`, {
+        headers: { 'X-Ally-Token': tok, 'X-Ally-Admin-Key': 'ally-local-admin-2026' },
+      });
+      const persistData = await adminPersistRes.json();
+
+      const expectedMilestones = ['gate_viewed', 'terms_accepted', 'patient_picker_opened', 'new_user_modal_opened', 'live_chat_opened'];
+      const missingMilestones = expectedMilestones.filter(m => !eventNames.has(m));
+      const modeOk = isProd
+        ? (persistData.mode === 'gcs+local' && Boolean(persistData.gcs_bucket))
+        : (persistData.mode === 'local' || persistData.mode === 'gcs+local');
+
+      return {
+        badEventStatus: badEvRes.status,
+        userTelStatus: userTelRes.status,
+        userPersistStatus: userPersistRes.status,
+        adminTelStatus: adminTelRes.status,
+        missingMilestones,
+        recordedCount: adminTelData.count,
+        persistMode: persistData.mode,
+        gcsBucket: persistData.gcs_bucket,
+        modeOk,
+      };
+    }, { apiBase: API, tok: token, isProd: URL.includes('run.app') });
+
+    record(
+      'TC-NU-12',
+      'Funnel Telemetry Milestones, Admin RBAC & GCS/Local Persistence Backend Audit',
+      telemetryAndPersistAudit.badEventStatus === 400 &&
+        telemetryAndPersistAudit.userTelStatus === 403 &&
+        telemetryAndPersistAudit.userPersistStatus === 403 &&
+        telemetryAndPersistAudit.adminTelStatus === 200 &&
+        telemetryAndPersistAudit.missingMilestones.length === 0 &&
+        telemetryAndPersistAudit.modeOk,
+      `badEv=${telemetryAndPersistAudit.badEventStatus}, userTel=${telemetryAndPersistAudit.userTelStatus}, userPersist=${telemetryAndPersistAudit.userPersistStatus}, missingMilestones=[${telemetryAndPersistAudit.missingMilestones.join(',')}], events=${telemetryAndPersistAudit.recordedCount}, mode=${telemetryAndPersistAudit.persistMode}, bucket=${telemetryAndPersistAudit.gcsBucket || 'none'}`
+    );
+
   } catch (err) {
     console.error('Fatal test error:', err);
     record('FATAL', 'Unhandled test exception', false, err.message);

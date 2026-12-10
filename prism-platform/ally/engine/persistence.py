@@ -10,6 +10,8 @@ import json
 import os
 import sqlite3
 import tempfile
+import threading
+import urllib.parse
 from typing import Dict, Any, Optional, Tuple
 from pathlib import Path
 
@@ -26,6 +28,177 @@ from ally.engine.firewall import PatientFirewall
 # Default data directory: ALLY_DATA_DIR env var or ally/data/ relative to project root
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_DATA_DIR = os.environ.get("ALLY_DATA_DIR", str(_PROJECT_ROOT / "ally" / "data"))
+
+# Optional Google Cloud Storage durable mirror (enabled when ALLY_GCS_BUCKET is set)
+_GCS_LOCK = threading.Lock()
+_GCS_CREDS = None
+_GCS_SESSION = None
+_GCS_LAST_SYNC_COUNT = 0
+
+
+def _get_gcs_config() -> Tuple[str, str]:
+    bucket = os.environ.get("ALLY_GCS_BUCKET", "").strip()
+    raw_prefix = os.environ.get("ALLY_GCS_PREFIX", "ally_data").strip().strip("/")
+    prefix = f"{raw_prefix}/" if raw_prefix else ""
+    return bucket, prefix
+
+
+def get_persistence_backend_info() -> Dict[str, Any]:
+    """Return persistence configuration metadata (for admin diagnostics only)."""
+    bucket, prefix = _get_gcs_config()
+    return {
+        "mode": "gcs+local" if bucket else "local",
+        "gcs_bucket": bucket or None,
+        "gcs_prefix": prefix if bucket else None,
+        "last_gcs_sync_files": _GCS_LAST_SYNC_COUNT,
+    }
+
+
+def _get_gcs_auth_headers() -> Optional[Dict[str, str]]:
+    """Obtain a fresh OAuth2 Bearer header via Application Default Credentials."""
+    global _GCS_CREDS, _GCS_SESSION
+    try:
+        import google.auth
+        from google.auth.transport.requests import Request as GoogleAuthRequest
+        import requests
+    except Exception as e:
+        print(f"[WARN] GCS auth imports unavailable: {e}")
+        return None
+
+    with _GCS_LOCK:
+        if _GCS_SESSION is None:
+            _GCS_SESSION = requests.Session()
+        if _GCS_CREDS is None:
+            creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/devstorage.read_write"])
+            _GCS_CREDS = creds
+        if not _GCS_CREDS.valid or not _GCS_CREDS.token:
+            _GCS_CREDS.refresh(GoogleAuthRequest(session=_GCS_SESSION))
+        token = _GCS_CREDS.token
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _gcs_upload_json(filename: str, content: str) -> bool:
+    """Upload a JSON file to GCS when ALLY_GCS_BUCKET is configured."""
+    bucket, prefix = _get_gcs_config()
+    if not bucket:
+        return False
+    try:
+        headers = _get_gcs_auth_headers()
+        if not headers:
+            return False
+        object_name = f"{prefix}{filename}"
+        url = (
+            f"https://storage.googleapis.com/upload/storage/v1/b/"
+            f"{urllib.parse.quote(bucket, safe='')}/o"
+            f"?uploadType=media&name={urllib.parse.quote(object_name, safe='')}"
+        )
+        headers["Content-Type"] = "application/json; charset=utf-8"
+        resp = _GCS_SESSION.post(url, headers=headers, data=content.encode("utf-8"), timeout=15)
+        if resp.status_code not in (200, 201):
+            print(f"[WARN] GCS upload failed for {object_name}: HTTP {resp.status_code} {resp.text[:200]}")
+            return False
+        return True
+    except Exception as e:
+        print(f"[WARN] GCS upload exception for {filename}: {e}")
+        return False
+
+
+def _gcs_delete_object(filename: str) -> bool:
+    """Delete a JSON object from GCS when ALLY_GCS_BUCKET is configured."""
+    bucket, prefix = _get_gcs_config()
+    if not bucket:
+        return False
+    try:
+        headers = _get_gcs_auth_headers()
+        if not headers:
+            return False
+        object_name = f"{prefix}{filename}"
+        url = (
+            f"https://storage.googleapis.com/storage/v1/b/"
+            f"{urllib.parse.quote(bucket, safe='')}/o/"
+            f"{urllib.parse.quote(object_name, safe='')}"
+        )
+        resp = _GCS_SESSION.delete(url, headers=headers, timeout=15)
+        if resp.status_code not in (200, 204, 404):
+            print(f"[WARN] GCS delete failed for {object_name}: HTTP {resp.status_code} {resp.text[:200]}")
+            return False
+        return True
+    except Exception as e:
+        print(f"[WARN] GCS delete exception for {filename}: {e}")
+        return False
+
+
+def sync_from_gcs(data_dir: str = DEFAULT_DATA_DIR) -> int:
+    """
+    Download all persisted JSON objects from GCS into data_dir on startup so
+    custom user profiles, graphs, acknowledgements, and feedback survive Cloud Run restarts.
+    """
+    global _GCS_LAST_SYNC_COUNT
+    bucket, prefix = _get_gcs_config()
+    if not bucket:
+        return 0
+    _ensure_dir(data_dir)
+    downloaded = 0
+    _NON_PATIENT_JSON_FILES = {"tester_acknowledgements.json", "user_feedback.json"}
+    try:
+        page_token: Optional[str] = None
+        while True:
+            headers = _get_gcs_auth_headers()
+            if not headers:
+                break
+            params = {"prefix": prefix}
+            if page_token:
+                params["pageToken"] = page_token
+            list_url = (
+                f"https://storage.googleapis.com/storage/v1/b/"
+                f"{urllib.parse.quote(bucket, safe='')}/o"
+            )
+            resp = _GCS_SESSION.get(list_url, headers=headers, params=params, timeout=15)
+            if resp.status_code != 200:
+                print(f"[WARN] GCS list failed for gs://{bucket}/{prefix}: HTTP {resp.status_code} {resp.text[:200]}")
+                break
+            body = resp.json()
+            for item in body.get("items", []):
+                obj_name = str(item.get("name") or "")
+                if not obj_name.endswith(".json"):
+                    continue
+                basename = obj_name[len(prefix):] if obj_name.startswith(prefix) else os.path.basename(obj_name)
+                if not basename or "/" in basename or basename.startswith("."):
+                    continue
+                dl_url = (
+                    f"https://storage.googleapis.com/storage/v1/b/"
+                    f"{urllib.parse.quote(bucket, safe='')}/o/"
+                    f"{urllib.parse.quote(obj_name, safe='')}?alt=media"
+                )
+                dl_resp = _GCS_SESSION.get(dl_url, headers=headers, timeout=15)
+                if dl_resp.status_code != 200:
+                    print(f"[WARN] GCS download failed for {obj_name}: HTTP {dl_resp.status_code}")
+                    continue
+                content = dl_resp.text
+                target_path = os.path.join(data_dir, basename)
+                fd, tmp_path = tempfile.mkstemp(prefix=f".gcs_{basename}_", suffix=".tmp", dir=data_dir)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        f.write(content)
+                    os.replace(tmp_path, target_path)
+                finally:
+                    if os.path.exists(tmp_path):
+                        try:
+                            os.remove(tmp_path)
+                        except OSError:
+                            pass
+                if basename not in _NON_PATIENT_JSON_FILES:
+                    patient_id = basename.rsplit(".json", 1)[0]
+                    _save_to_sqlite(data_dir, patient_id, content)
+                downloaded += 1
+            page_token = body.get("nextPageToken")
+            if not page_token:
+                break
+        _GCS_LAST_SYNC_COUNT = downloaded
+        print(f"[OK] Synced {downloaded} file(s) from gs://{bucket}/{prefix} into {data_dir}")
+    except Exception as e:
+        print(f"[WARN] GCS startup sync exception: {e}")
+    return downloaded
 
 
 def _ensure_dir(data_dir: str) -> None:
@@ -118,6 +291,7 @@ def delete_patient_record(patient_id: str, data_dir: str = DEFAULT_DATA_DIR) -> 
             pass
         finally:
             conn.close()
+    _gcs_delete_object(f"{patient_id}.json")
 
 
 def _sanitize_for_json(obj):
@@ -194,6 +368,7 @@ def save_patient(patient_graph: PatientGraph, data_dir: str = DEFAULT_DATA_DIR) 
                 pass
 
     _save_to_sqlite(data_dir, patient_id, serialized)
+    _gcs_upload_json(f"{patient_id}.json", serialized)
     return file_path
 
 
@@ -321,8 +496,10 @@ def save_all(firewall: PatientFirewall, data_dir: str = DEFAULT_DATA_DIR) -> int
 def load_all(data_dir: str = DEFAULT_DATA_DIR) -> Optional[PatientFirewall]:
     """
     Load all patient records from the data directory (JSON or SQLite) into a new PatientFirewall.
+    When ALLY_GCS_BUCKET is set, syncs durable JSON objects from GCS into data_dir first.
     Returns None if the data directory doesn't exist or has no patient records.
     """
+    sync_from_gcs(data_dir)
     if not os.path.isdir(data_dir):
         return None
 
@@ -399,8 +576,10 @@ def save_tester_acknowledgement(record: Dict[str, Any], data_dir: str = DEFAULT_
             existing = []
 
     existing.append(record)
+    serialized_ack = json.dumps(existing, indent=2, ensure_ascii=False)
     with open(ack_file, "w", encoding="utf-8") as f:
-        json.dump(existing, f, indent=2, ensure_ascii=False)
+        f.write(serialized_ack)
+    _gcs_upload_json("tester_acknowledgements.json", serialized_ack)
 
     db_file = _sqlite_path(data_dir)
     conn = sqlite3.connect(db_file, timeout=10.0)
@@ -491,8 +670,10 @@ def save_user_feedback(record: Dict[str, Any], data_dir: str = DEFAULT_DATA_DIR)
             existing = []
 
     existing.append(record)
+    serialized_fb = json.dumps(existing, indent=2, ensure_ascii=False)
     with open(fb_file, "w", encoding="utf-8") as f:
-        json.dump(existing, f, indent=2, ensure_ascii=False)
+        f.write(serialized_fb)
+    _gcs_upload_json("user_feedback.json", serialized_fb)
 
     db_file = _sqlite_path(data_dir)
     conn = sqlite3.connect(db_file, timeout=10.0)
